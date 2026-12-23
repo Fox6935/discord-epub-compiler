@@ -552,6 +552,7 @@ class ArchiveDB:
         message_created_at: datetime,
         epub_bytes: bytes,
         archive_generation: int,
+        append_only: bool = False,
     ) -> str:
         return await self.run(
             self._import_epub_bytes_sync,
@@ -564,6 +565,7 @@ class ArchiveDB:
             message_created_at,
             epub_bytes,
             archive_generation,
+            append_only,
         )
 
     def _import_epub_bytes_sync(
@@ -578,6 +580,7 @@ class ArchiveDB:
         message_created_at: datetime,
         epub_bytes: bytes,
         archive_generation: int,
+        append_only: bool,
     ) -> str:
         watch_row = conn.execute(
             """
@@ -683,9 +686,9 @@ class ArchiveDB:
             archive_checksum = compute_archive_checksum(
                 (component[0], component[2]) for component in components
             )
-            historical_complete = bool(watch_row["historical_scan_complete"])
-
-            if historical_complete:
+            # Recovery must preserve existing positions even during an unfinished initial scan.
+            append = append_only or watch_row["historical_scan_complete"]
+            if append:
                 effective_order = (
                     conn.execute(
                         """
@@ -761,7 +764,7 @@ class ArchiveDB:
                     ),
                 )
 
-            if not historical_complete:
+            if not append:
                 rows = conn.execute(
                     """
                     SELECT id FROM archived_epub

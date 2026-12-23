@@ -39,7 +39,7 @@ CHANNEL_MAINTENANCE_IDS: Set[int] = set()
 LIVE_IMPORT_QUEUE: asyncio.Queue[tuple[discord.Message, int, int]] = asyncio.Queue()
 QUEUED_LIVE_IMPORT_KEYS: Set[tuple[int, int, int]] = set()
 LIVE_IMPORT_PENDING_BY_MESSAGE: Dict[tuple[int, int], int] = {}
-IMPORTING_ATTACHMENT_KEYS: Set[tuple[int, int, int]] = set()
+IMPORTING_ATTACHMENT_KEYS: Set[tuple[int, int, int, int]] = set()
 IMPORTING_ATTACHMENT_LOCK = asyncio.Lock()
 BACKGROUND_TASKS: Dict[str, asyncio.Task] = {}
 CATCHUP_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_CATCHUPS)
@@ -218,6 +218,8 @@ async def import_message_epubs(
     archive_generation: int,
     only_attachment_indexes: Optional[Set[int]] = None,
     scan_progress: Optional[ScanProgress] = None,
+    *,
+    recover_bin_only: bool = False,
 ) -> int:
     if not is_configured_guild(message.guild):
         return 0
@@ -226,6 +228,7 @@ async def import_message_epubs(
         (idx, att)
         for idx, att in enumerate(message.attachments)
         if is_epub_attachment(att)
+        and (not recover_bin_only or att.filename.lower().endswith(".bin"))
         and (
             only_attachment_indexes is None
             or idx in only_attachment_indexes
@@ -239,7 +242,8 @@ async def import_message_epubs(
     timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT_SECONDS)
     async with aiohttp.ClientSession(timeout=timeout) as http:
         for idx, att in epub_attachments:
-            import_key = (message.channel.id, message.id, idx)
+            # A pending download from a previous generation must not block a rebuild.
+            import_key = (message.channel.id, archive_generation, message.id, idx)
 
             if await ARCHIVE.is_attachment_archived(
                 message.channel.id,
@@ -267,6 +271,7 @@ async def import_message_epubs(
                         message_created_at=message.created_at,
                         epub_bytes=data,
                         archive_generation=archive_generation,
+                        append_only=recover_bin_only,
                     )
                     if result == "imported":
                         imported_count += 1
@@ -836,6 +841,50 @@ async def catch_up_channel_unlimited(channel: discord.TextChannel) -> None:
             await ARCHIVE_FAILURE_NOTIFIER.discard_channel(channel.id)
         else:
             await ARCHIVE_FAILURE_NOTIFIER.flush_channel(channel.id)
+
+
+async def recover_epub_bins(guild: discord.Guild, targets: dict[int, int]) -> tuple[int, int]:
+    recovered = scanned = 0
+    for channel_id, generation in targets.items():
+        channel = guild.get_channel(channel_id)
+        if not is_eligible_watch_channel(channel):
+            log_warning(f"Recovery skipped unavailable channel {channel_id}")
+            continue
+        blocking, _ = channel_permission_issues(channel)
+        if blocking:
+            log_warning(f"Recovery skipped #{channel.name}. Missing {', '.join(blocking)}")
+            continue
+
+        # Keep a local position so recovery never moves either saved scan cursor.
+        after = None
+        finished = False
+        try:
+            while True:
+                row = await get_watched_channel_row(channel_id)
+                if (
+                    row is None or row["archive_generation"] != generation
+                    or is_channel_in_maintenance(channel_id)
+                ):
+                    log_warning(f"Recovery stopped in #{channel.name} because the watch changed")
+                    break
+                if finished:
+                    scanned += 1
+                    await ARCHIVE_FAILURE_NOTIFIER.flush_channel(channel_id)
+                    break
+
+                count = 0
+                async for message in channel.history(
+                    limit=HISTORY_BATCH_SIZE, after=after, oldest_first=True,
+                ):
+                    after = message
+                    count += 1
+                    if message.attachments:
+                        recovered += await import_message_epubs(message, generation, recover_bin_only=True)
+                finished = count < HISTORY_BATCH_SIZE
+        except Exception as exc:
+            log_warning(f"Recovery failed in #{channel.name}: {safe_log_text(exc)}")
+
+    return recovered, scanned
 
 
 async def retry_channel_import_failures(channel: discord.TextChannel) -> None:

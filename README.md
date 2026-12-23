@@ -20,7 +20,7 @@ The bot imports EPUBs as messages arrive and during watched-channel backfills. C
 - Administrator settings modal for compile-action roles and archive-failure alert roles
 - Batched in-channel archive-failure alerts with a 15-second per-channel debounce
 - Verified SHA-256 checksums for retained EPUB components and archives
-- Destructive, confirmation-gated channel rescans
+- Recovery of missing `.epub.bin` attachments and confirmation-gated channel rebuilds
 - Soft delete support, including restore from the delete menu
 - Reorder support using neighbor placement
 
@@ -96,16 +96,22 @@ Delete and reorder require Discord Administrator or one configured role.
 
 ### `/rescan`
 
-Requires Discord Administrator and an actively watched channel.
+Requires Discord Administrator. Choose an action in a text or announcement channel.
 
-The command opens an ephemeral confirmation. Confirming permanently deletes that
-channel's archived EPUBs, history, custom ordering, scan cursors, and
-import failures from SQLite, then queues a full scan of Discord history. It never
-deletes Discord messages or attachments. Files no longer present in Discord cannot
-be recovered.
+To recover missing `.epub.bin` files, select **This channel**, **This category**,
+or **All watched channels**. Recovery reads the full history of watched channels
+in that scope. It appends missing files and preserves existing entries, soft
+deletions, custom ordering, and scan positions. Only one recovery runs at a time.
+The bot logs the totals and updates the private reply if it is still available.
 
-If the same channel is already scanning, that scan is cancelled and restarted.
-If another channel is scanning, the rescan waits in the queue.
+**Delete and rebuild this channel's archive** requires a watched channel and
+a separate confirmation. Confirming permanently deletes that channel's archived
+EPUBs, history, custom ordering, scan cursors, and import failures from SQLite,
+then queues a full scan of Discord history. Discord messages and attachments
+stay intact. Files no longer present in Discord cannot be recovered.
+
+A rebuild cancels and restarts the current channel's historical scan. If another
+channel is scanning, the rebuild waits in the queue.
 
 ### Archive failure notifications
 

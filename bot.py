@@ -1,3 +1,4 @@
+import asyncio
 import contextlib
 from typing import Optional
 
@@ -9,7 +10,7 @@ from config import (
 )
 from db import (
     ARCHIVE, delete_import_failures_for_messages, get_compile_settings, get_watched_channel_row,
-    has_compile_action_permission, replace_compile_settings,
+    has_compile_action_permission, replace_compile_settings, watched_channels,
 )
 from epub_tools import is_epub_attachment
 from ingestion import (
@@ -20,7 +21,7 @@ from ingestion import (
     enqueue_live_message_epubs, reconcile_watched_category, retry_channel_import_failures,
     is_channel_in_maintenance, reset_and_enqueue_channel, scan_queue_size,
     start_startup_channel_work, upsert_watched_category, upsert_watched_channel,
-    refresh_channel_metadata,
+    recover_epub_bins, refresh_channel_metadata,
 )
 from models import CompileSession, SESSIONS, build_session_key, log, log_success, log_warning
 from ui import CompileLayoutView
@@ -301,8 +302,68 @@ async def compile_command(
     view.message = msg
 
 
-@bot.tree.command(name="rescan", description="Delete and rebuild this channel's EPUB archive")
-async def rescan_command(interaction: discord.Interaction) -> None:
+RECOVERY_LOCK = asyncio.Lock()
+
+
+async def recover_missing_files(
+    interaction: discord.Interaction, channel: discord.TextChannel, action: str,
+) -> None:
+    if action == "recover_channel":
+        selected = {channel.id}
+    elif action == "recover_category":
+        if channel.category is None:
+            await interaction.response.send_message("This channel has no category.", ephemeral=True)
+            return
+        selected = {child.id for child in channel.category.text_channels}
+    elif action == "recover_all":
+        selected = None
+    else:
+        await interaction.response.send_message("Unknown recovery action.", ephemeral=True)
+        return
+
+    if RECOVERY_LOCK.locked():
+        await interaction.response.send_message("A recovery scan is already running.", ephemeral=True)
+        return
+
+    async with RECOVERY_LOCK:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        targets = {
+            row["channel_id"]: row["archive_generation"]
+            for row in await watched_channels()
+            if selected is None or row["channel_id"] in selected
+        }
+        if not targets:
+            await interaction.edit_original_response(content="No watched channels in this selection.")
+            return
+
+        channels = "channel" if len(targets) == 1 else "channels"
+        await interaction.edit_original_response(
+            content=f"Checking {len(targets)} watched {channels} for missing .epub.bin files. "
+            "The final count will also appear in the bot log."
+        )
+        recovered, scanned = await recover_epub_bins(channel.guild, targets)
+        files = "file" if recovered == 1 else "files"
+        report = f"Recovered {recovered} .epub.bin {files}. Scanned {scanned} of {len(targets)} watched {channels}."
+        if scanned < len(targets):
+            report += " See the bot log for skipped or interrupted channels."
+        log(report)
+        if not interaction.is_expired():
+            with contextlib.suppress(discord.HTTPException):
+                await interaction.edit_original_response(content=report)
+
+
+@bot.tree.command(name="rescan", description="Recover missing .epub.bin files or rebuild this channel's archive")
+@app_commands.describe(action="Choose where to recover missing files or rebuild the current channel")
+@app_commands.choices(action=[
+    app_commands.Choice(name="This channel (recover missing .epub.bin files)", value="recover_channel"),
+    app_commands.Choice(name="This category (recover missing .epub.bin files)", value="recover_category"),
+    app_commands.Choice(name="All watched channels (recover missing .epub.bin files)", value="recover_all"),
+    app_commands.Choice(name="Delete and rebuild this channel's archive", value="rebuild_channel"),
+])
+async def rescan_command(
+    interaction: discord.Interaction,
+    action: app_commands.Choice[str],
+) -> None:
     if interaction.guild is None or interaction.channel is None:
         await interaction.response.send_message("Use this command in a server channel.", ephemeral=True)
         return
@@ -319,6 +380,10 @@ async def rescan_command(interaction: discord.Interaction) -> None:
             ephemeral=True,
         )
         return
+    if action.value != "rebuild_channel":
+        await recover_missing_files(interaction, channel, action.value)
+        return
+
     if is_channel_in_maintenance(channel.id):
         await interaction.response.send_message("This channel is already being reset.", ephemeral=True)
         return
