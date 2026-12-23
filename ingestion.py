@@ -35,11 +35,13 @@ QUEUED_SCAN_GENERATIONS: Dict[int, int] = {}
 ACTIVE_SCAN_CHANNEL_IDS: Set[int] = set()
 ACTIVE_SCAN_HEARTBEATS: Dict[int, float] = {}
 ACTIVE_SCAN_TASKS: Dict[int, asyncio.Task] = {}
+ACTIVE_RECOVERIES: Dict[int, asyncio.Task] = {}
 CHANNEL_MAINTENANCE_IDS: Set[int] = set()
-LIVE_IMPORT_QUEUE: asyncio.Queue[tuple[discord.Message, int, int]] = asyncio.Queue()
+# Replacements must finish before a later message can advance the saved cursor.
+LIVE_IMPORT_QUEUE: asyncio.PriorityQueue[tuple[int, int, int, discord.Message]] = asyncio.PriorityQueue()
 QUEUED_LIVE_IMPORT_KEYS: Set[tuple[int, int, int]] = set()
 LIVE_IMPORT_PENDING_BY_MESSAGE: Dict[tuple[int, int], int] = {}
-IMPORTING_ATTACHMENT_KEYS: Set[tuple[int, int, int]] = set()
+IMPORTING_ATTACHMENT_KEYS: Set[tuple[int, int, int, int]] = set()
 IMPORTING_ATTACHMENT_LOCK = asyncio.Lock()
 BACKGROUND_TASKS: Dict[str, asyncio.Task] = {}
 CATCHUP_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_CATCHUPS)
@@ -154,6 +156,8 @@ async def upsert_watched_channel(channel: discord.abc.GuildChannel, enabled: boo
         _refresh_channel_metadata(conn, channel)
 
     await ARCHIVE.run(sync)
+    if not enabled and channel.id in ACTIVE_RECOVERIES:
+        ACTIVE_RECOVERIES[channel.id].cancel()
 
 
 async def upsert_watched_category(category: discord.CategoryChannel, enabled: bool) -> None:
@@ -216,22 +220,42 @@ async def fetch_attachment_bytes(http: aiohttp.ClientSession, att: discord.Attac
 async def import_message_epubs(
     message: discord.Message,
     archive_generation: int,
-    only_attachment_indexes: Optional[Set[int]] = None,
     scan_progress: Optional[ScanProgress] = None,
+    *,
+    recover_bin_only: bool = False,
+    live_attachment_id: Optional[int] = None,
+    retry_indexes: Optional[Set[int]] = None,
 ) -> int:
     if not is_configured_guild(message.guild):
         return 0
 
-    epub_attachments = [
-        (idx, att)
-        for idx, att in enumerate(message.attachments)
-        if is_epub_attachment(att)
-        and (
-            only_attachment_indexes is None
-            or idx in only_attachment_indexes
-        )
-    ]
+    epubs = [(i, att) for i, att in enumerate(message.attachments) if is_epub_attachment(att)]
+    if not epubs and not retry_indexes:
+        return 0
+    if recover_bin_only and not any(att.filename.lower().endswith(".bin") for _, att in epubs):
+        return 0
 
+    pending = await ARCHIVE.pending_attachments(
+        message.channel.id, message.id, archive_generation,
+        [(i, att.id, att.filename, att.size) for i, att in epubs],
+        edited=message.edited_at is not None,
+    )
+    if pending is None:
+        return 0
+    if retry_indexes is not None:
+        await delete_import_failure_keys(
+            (message.channel.id, message.id, index)
+            for index in retry_indexes.difference(pending.values())
+        )
+
+    epub_attachments = [
+        (pending[att.id], att)
+        for _, att in epubs
+        if att.id in pending
+        and (not recover_bin_only or att.filename.lower().endswith(".bin"))
+        and (live_attachment_id is None or att.id == live_attachment_id)
+        and (retry_indexes is None or pending[att.id] in retry_indexes)
+    ]
     if not epub_attachments:
         return 0
 
@@ -239,14 +263,8 @@ async def import_message_epubs(
     timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT_SECONDS)
     async with aiohttp.ClientSession(timeout=timeout) as http:
         for idx, att in epub_attachments:
-            import_key = (message.channel.id, message.id, idx)
-
-            if await ARCHIVE.is_attachment_archived(
-                message.channel.id,
-                message.id,
-                idx,
-            ):
-                continue
+            # A pending download from a previous generation must not block a rebuild.
+            import_key = (message.channel.id, archive_generation, message.id, att.id)
 
             async with IMPORTING_ATTACHMENT_LOCK:
                 if import_key in IMPORTING_ATTACHMENT_KEYS:
@@ -261,7 +279,7 @@ async def import_message_epubs(
                         guild_id=GUILD_ID,
                         channel_id=message.channel.id,
                         message_id=message.id,
-                        attachment_index=idx,
+                        attachment_id=att.id,
                         filename=att.filename,
                         attachment_size=att.size,
                         message_created_at=message.created_at,
@@ -273,7 +291,7 @@ async def import_message_epubs(
                         if scan_progress is not None:
                             scan_progress.archived_epubs += 1
                             scan_progress.update(att.filename)
-                        else:
+                        if scan_progress is None or recover_bin_only:
                             channel_name = safe_log_text(getattr(message.channel, "name", message.channel.id), 80)
                             log_success(f"Archived {safe_log_text(att.filename)} from #{channel_name}")
                 except Exception as exc:
@@ -316,11 +334,11 @@ def enqueue_live_message_epubs(message: discord.Message, archive_generation: int
     queued = 0
     message_key = (message.channel.id, message.id)
 
-    for idx, att in enumerate(message.attachments):
+    for att in message.attachments:
         if not is_epub_attachment(att):
             continue
 
-        key = (message.channel.id, message.id, idx)
+        key = (message.channel.id, message.id, att.id)
 
         if key in QUEUED_LIVE_IMPORT_KEYS:
             continue
@@ -329,7 +347,7 @@ def enqueue_live_message_epubs(message: discord.Message, archive_generation: int
         LIVE_IMPORT_PENDING_BY_MESSAGE[message_key] = (
             LIVE_IMPORT_PENDING_BY_MESSAGE.get(message_key, 0) + 1
         )
-        LIVE_IMPORT_QUEUE.put_nowait((message, idx, archive_generation))
+        LIVE_IMPORT_QUEUE.put_nowait((message.id, att.id, archive_generation, message))
         queued += 1
 
     return queued
@@ -337,9 +355,10 @@ def enqueue_live_message_epubs(message: discord.Message, archive_generation: int
 
 async def live_import_worker() -> None:
     while True:
-        message, attachment_index, archive_generation = await LIVE_IMPORT_QUEUE.get()
-        key = (message.channel.id, message.id, attachment_index)
-        message_key = (message.channel.id, message.id)
+        message_id, attachment_id, archive_generation, message = await LIVE_IMPORT_QUEUE.get()
+        key = (message.channel.id, message_id, attachment_id)
+        message_key = (message.channel.id, message_id)
+        cancelled = False
 
         try:
             created_at = message.created_at
@@ -362,11 +381,19 @@ async def live_import_worker() -> None:
             except discord.NotFound:
                 continue
 
+            if not any(att.id == attachment_id for att in fresh_message.attachments):
+                # A replacement upload has a new ID and no new message event.
+                enqueue_live_message_epubs(fresh_message, archive_generation)
+                continue
+
             await import_message_epubs(
                 fresh_message,
                 archive_generation,
-                only_attachment_indexes={attachment_index},
+                live_attachment_id=attachment_id,
             )
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
         except Exception as exc:
             log_warning(f"Queued live import failed for message {message.id}: {safe_log_text(exc)}")
             if DEBUG_LOGS:
@@ -377,16 +404,14 @@ async def live_import_worker() -> None:
 
             if remaining <= 0:
                 LIVE_IMPORT_PENDING_BY_MESSAGE.pop(message_key, None)
-                await advance_channel_last_processed_message(
-                    message.channel.id,
-                    message.id,
-                    archive_generation,
-                )
+                if not cancelled:
+                    await advance_channel_last_processed_message(message.channel.id, message_id, archive_generation)
             else:
                 LIVE_IMPORT_PENDING_BY_MESSAGE[message_key] = remaining
 
             LIVE_IMPORT_QUEUE.task_done()
-            await asyncio.sleep(LIVE_IMPORT_RATE_SECONDS)
+            if not cancelled:
+                await asyncio.sleep(LIVE_IMPORT_RATE_SECONDS)
 
 
 async def start_historical_scan(channel: discord.TextChannel, archive_generation: int) -> str:
@@ -722,6 +747,8 @@ async def reset_and_enqueue_channel(
             category_id=getattr(getattr(channel, "category", None), "id", None),
             channel_name=channel.name,
         )
+        if channel.id in ACTIVE_RECOVERIES:
+            ACTIVE_RECOVERIES[channel.id].cancel()
         queued = await enqueue_historical_scan(
             channel,
             source="rescan",
@@ -838,6 +865,59 @@ async def catch_up_channel_unlimited(channel: discord.TextChannel) -> None:
             await ARCHIVE_FAILURE_NOTIFIER.flush_channel(channel.id)
 
 
+async def recover_epub_bins(guild: discord.Guild, targets: dict[int, int]) -> tuple[int, int]:
+    async def scan(channel: discord.TextChannel, generation: int, progress: ScanProgress) -> bool:
+        # Use a local cursor so recovery never changes either saved scan position.
+        after = None
+        finished = False
+        while True:
+            row = await get_watched_channel_row(channel.id)
+            if row is None or row["archive_generation"] != generation or is_channel_in_maintenance(channel.id):
+                log_warning(f"Recovery stopped in #{channel.name} because the watch changed")
+                return False
+            if finished:
+                await ARCHIVE_FAILURE_NOTIFIER.flush_channel(channel.id)
+                return True
+
+            count = 0
+            async for message in channel.history(limit=HISTORY_BATCH_SIZE, after=after, oldest_first=True):
+                after = message
+                count += 1
+                if message.attachments:
+                    await import_message_epubs(message, generation, scan_progress=progress, recover_bin_only=True)
+            finished = count < HISTORY_BATCH_SIZE
+
+    recovered = scanned = 0
+    for channel_id, generation in targets.items():
+        channel = guild.get_channel(channel_id)
+        if not is_eligible_watch_channel(channel):
+            log_warning(f"Recovery skipped unavailable channel {channel_id}")
+            continue
+        blocking, _ = channel_permission_issues(channel)
+        if blocking:
+            log_warning(f"Recovery skipped #{channel.name}. Missing {', '.join(blocking)}")
+            continue
+
+        # Disabling or rebuilding one channel must not cancel the rest of a server scan.
+        progress = ScanProgress(channel.name)
+        task = asyncio.create_task(scan(channel, generation, progress))
+        ACTIVE_RECOVERIES[channel_id] = task
+        try:
+            if await task:
+                scanned += 1
+        except asyncio.CancelledError:
+            if asyncio.current_task().cancelling():
+                raise
+            log_warning(f"Recovery stopped in #{channel.name} because the watch changed")
+        except Exception as exc:
+            log_warning(f"Recovery failed in #{channel.name}: {safe_log_text(exc)}")
+        finally:
+            recovered += progress.archived_epubs
+            ACTIVE_RECOVERIES.pop(channel_id, None)
+
+    return recovered, scanned
+
+
 async def retry_channel_import_failures(channel: discord.TextChannel) -> None:
     watch = await get_watched_channel_row(channel.id)
     if watch is None:
@@ -876,26 +956,7 @@ async def retry_channel_import_failures(channel: discord.TextChannel) -> None:
             log_warning(f"Failed to fetch message {message_id} for retry: {exc}")
             continue
 
-        current_epub_indexes = {
-            index
-            for index, attachment in enumerate(message.attachments)
-            if is_epub_attachment(attachment)
-        }
-        missing_indexes = attachment_indexes - current_epub_indexes
-        if missing_indexes:
-            await delete_import_failure_keys(
-                (channel.id, message_id, attachment_index)
-                for attachment_index in missing_indexes
-            )
-        retry_indexes = attachment_indexes & current_epub_indexes
-        if not retry_indexes:
-            continue
-
-        await import_message_epubs(
-            message,
-            archive_generation,
-            only_attachment_indexes=retry_indexes,
-        )
+        await import_message_epubs(message, archive_generation, retry_indexes=attachment_indexes)
 
     await ARCHIVE_FAILURE_NOTIFIER.flush_channel(channel.id)
 
