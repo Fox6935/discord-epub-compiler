@@ -98,7 +98,7 @@ Delete and reorder require Discord Administrator or one configured role.
 
 Requires Discord Administrator. Choose an action in a text or announcement channel.
 
-To recover missing `.epub.bin` files, select **This channel**, **This category**,
+To recover missing epub files, select **This channel**, **This category**,
 or **All watched channels**. Recovery reads the full history of watched channels
 in that scope. Recovered files take their original positions by Discord message
 and attachment order. Existing books keep their relative order, including manual
