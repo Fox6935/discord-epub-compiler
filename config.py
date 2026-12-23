@@ -43,7 +43,7 @@ MAX_CONCURRENT_CATCHUPS = 2
 ILLEGAL_OUTPUT_NAME_RE = re.compile(r"[^A-Za-z0-9 _.,'()\-]")
 SAFE_FILE_RE = re.compile(r"[^A-Za-z0-9._\-]")
 SAFE_META_RE = re.compile(r"\s+")
-EPUB_EXT_RE = re.compile(r"\.epub$", re.IGNORECASE)
+EPUB_EXT_RE = re.compile(r"\.epub(?:\.bin)?$", re.IGNORECASE)
 
 CONTAINER_NS = {"c": "urn:oasis:names:tc:opendocument:xmlns:container"}
 XHTML_NS = "http://www.w3.org/1999/xhtml"
