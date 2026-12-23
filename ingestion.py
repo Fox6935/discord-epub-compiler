@@ -37,7 +37,8 @@ ACTIVE_SCAN_HEARTBEATS: Dict[int, float] = {}
 ACTIVE_SCAN_TASKS: Dict[int, asyncio.Task] = {}
 ACTIVE_RECOVERIES: Dict[int, asyncio.Task] = {}
 CHANNEL_MAINTENANCE_IDS: Set[int] = set()
-LIVE_IMPORT_QUEUE: asyncio.Queue[tuple[discord.Message, int, int]] = asyncio.Queue()
+# Replacements must finish before a later message can advance the saved cursor.
+LIVE_IMPORT_QUEUE: asyncio.PriorityQueue[tuple[int, int, int, discord.Message]] = asyncio.PriorityQueue()
 QUEUED_LIVE_IMPORT_KEYS: Set[tuple[int, int, int]] = set()
 LIVE_IMPORT_PENDING_BY_MESSAGE: Dict[tuple[int, int], int] = {}
 IMPORTING_ATTACHMENT_KEYS: Set[tuple[int, int, int, int]] = set()
@@ -346,7 +347,7 @@ def enqueue_live_message_epubs(message: discord.Message, archive_generation: int
         LIVE_IMPORT_PENDING_BY_MESSAGE[message_key] = (
             LIVE_IMPORT_PENDING_BY_MESSAGE.get(message_key, 0) + 1
         )
-        LIVE_IMPORT_QUEUE.put_nowait((message, att.id, archive_generation))
+        LIVE_IMPORT_QUEUE.put_nowait((message.id, att.id, archive_generation, message))
         queued += 1
 
     return queued
@@ -354,9 +355,10 @@ def enqueue_live_message_epubs(message: discord.Message, archive_generation: int
 
 async def live_import_worker() -> None:
     while True:
-        message, attachment_id, archive_generation = await LIVE_IMPORT_QUEUE.get()
-        key = (message.channel.id, message.id, attachment_id)
-        message_key = (message.channel.id, message.id)
+        message_id, attachment_id, archive_generation, message = await LIVE_IMPORT_QUEUE.get()
+        key = (message.channel.id, message_id, attachment_id)
+        message_key = (message.channel.id, message_id)
+        cancelled = False
 
         try:
             created_at = message.created_at
@@ -389,6 +391,9 @@ async def live_import_worker() -> None:
                 archive_generation,
                 live_attachment_id=attachment_id,
             )
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
         except Exception as exc:
             log_warning(f"Queued live import failed for message {message.id}: {safe_log_text(exc)}")
             if DEBUG_LOGS:
@@ -399,16 +404,14 @@ async def live_import_worker() -> None:
 
             if remaining <= 0:
                 LIVE_IMPORT_PENDING_BY_MESSAGE.pop(message_key, None)
-                await advance_channel_last_processed_message(
-                    message.channel.id,
-                    message.id,
-                    archive_generation,
-                )
+                if not cancelled:
+                    await advance_channel_last_processed_message(message.channel.id, message_id, archive_generation)
             else:
                 LIVE_IMPORT_PENDING_BY_MESSAGE[message_key] = remaining
 
             LIVE_IMPORT_QUEUE.task_done()
-            await asyncio.sleep(LIVE_IMPORT_RATE_SECONDS)
+            if not cancelled:
+                await asyncio.sleep(LIVE_IMPORT_RATE_SECONDS)
 
 
 async def start_historical_scan(channel: discord.TextChannel, archive_generation: int) -> str:
