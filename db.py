@@ -147,6 +147,40 @@ def compute_archive_checksum(components: Iterable[Tuple[str, bytes]]) -> bytes:
     return outer.digest()
 
 
+def reserve_post_order(
+    conn: sqlite3.Connection, guild_id: int, channel_id: int, message_id: int, attachment_index: int,
+) -> int:
+    # Use the same chronology as a full scan, but keep existing books in their chosen order.
+    earlier = conn.execute(
+        """
+        SELECT COUNT(*) FROM archived_epub
+        WHERE guild_id = ? AND channel_id = ?
+          AND (message_id, attachment_index) < (?, ?)
+        """,
+        (guild_id, channel_id, message_id, attachment_index),
+    ).fetchone()[0]
+
+    # Reserve positions for soft-deleted books too, in case they are restored.
+    position = 1
+    if earlier:
+        position = conn.execute(
+            """
+            SELECT effective_order + 1 FROM archived_epub
+            WHERE channel_id = ?
+            ORDER BY effective_order LIMIT 1 OFFSET ?
+            """,
+            (channel_id, earlier - 1),
+        ).fetchone()[0]
+    conn.execute(
+        """
+        UPDATE archived_epub SET effective_order = effective_order + 1
+        WHERE channel_id = ? AND effective_order >= ?
+        """,
+        (channel_id, position),
+    )
+    return position
+
+
 class ArchiveDB:
     def __init__(self, path: str):
         self.path = path
@@ -552,7 +586,6 @@ class ArchiveDB:
         message_created_at: datetime,
         epub_bytes: bytes,
         archive_generation: int,
-        append_only: bool = False,
     ) -> str:
         return await self.run(
             self._import_epub_bytes_sync,
@@ -565,7 +598,6 @@ class ArchiveDB:
             message_created_at,
             epub_bytes,
             archive_generation,
-            append_only,
         )
 
     def _import_epub_bytes_sync(
@@ -580,7 +612,6 @@ class ArchiveDB:
         message_created_at: datetime,
         epub_bytes: bytes,
         archive_generation: int,
-        append_only: bool,
     ) -> str:
         watch_row = conn.execute(
             """
@@ -686,9 +717,13 @@ class ArchiveDB:
             archive_checksum = compute_archive_checksum(
                 (component[0], component[2]) for component in components
             )
-            # Recovery must preserve existing positions even during an unfinished initial scan.
-            append = append_only or watch_row["historical_scan_complete"]
-            if append:
+            historical_complete = bool(watch_row["historical_scan_complete"])
+
+            # A missed file may also arrive later through the normal failure retry.
+            place_by_post = filename.lower().endswith(".epub.bin")
+            if place_by_post:
+                effective_order = reserve_post_order(conn, guild_id, channel_id, message_id, attachment_index)
+            elif historical_complete:
                 effective_order = (
                     conn.execute(
                         """
@@ -764,7 +799,7 @@ class ArchiveDB:
                     ),
                 )
 
-            if not append:
+            if not historical_complete and not place_by_post:
                 rows = conn.execute(
                     """
                     SELECT id FROM archived_epub

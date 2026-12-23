@@ -100,9 +100,11 @@ Requires Discord Administrator. Choose an action in a text or announcement chann
 
 To recover missing `.epub.bin` files, select **This channel**, **This category**,
 or **All watched channels**. Recovery reads the full history of watched channels
-in that scope. It appends missing files and preserves existing entries, soft
-deletions, custom ordering, and scan positions. Only one recovery runs at a time.
-The bot logs the totals and updates the private reply if it is still available.
+in that scope. Recovered files take their original positions by Discord message
+and attachment order. Existing books keep their relative order, including manual
+reordering. Recovery preserves soft deletions and scan positions. Only one
+recovery runs at a time. The bot logs the totals and updates the private reply
+if it is still available.
 
 **Delete and rebuild this channel's archive** requires a watched channel and
 a separate confirmation. Confirming permanently deletes that channel's archived

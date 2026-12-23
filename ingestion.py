@@ -271,7 +271,6 @@ async def import_message_epubs(
                         message_created_at=message.created_at,
                         epub_bytes=data,
                         archive_generation=archive_generation,
-                        append_only=recover_bin_only,
                     )
                     if result == "imported":
                         imported_count += 1
