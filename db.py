@@ -148,6 +148,18 @@ def compute_archive_checksum(components: Iterable[Tuple[str, bytes]]) -> bytes:
     return outer.digest()
 
 
+def channel_order(conn: sqlite3.Connection, channel_id: int) -> List[sqlite3.Row]:
+    # Older archives may have reused a soft-deleted book's position. Break
+    # ties by post without changing the relative order of manual moves.
+    return conn.execute(
+        """
+        SELECT id, effective_order, is_deleted FROM archived_epub WHERE channel_id = ?
+        ORDER BY effective_order, message_id, attachment_index
+        """,
+        (channel_id,),
+    ).fetchall()
+
+
 def reserve_post_order(
     conn: sqlite3.Connection, guild_id: int, channel_id: int, message_id: int, attachment_index: int,
 ) -> int:
@@ -166,15 +178,7 @@ def reserve_post_order(
             (channel_id,),
         ).fetchone()[0]
 
-    # Older archives can have a deleted book and a live one sharing a position.
-    # Break those ties by post, preserving the relative order of manually moved books.
-    rows = conn.execute(
-        """
-        SELECT id, effective_order FROM archived_epub WHERE channel_id = ?
-        ORDER BY effective_order, message_id, attachment_index
-        """,
-        (channel_id,),
-    ).fetchall()
+    rows = channel_order(conn, channel_id)
     position = len(rows) - later + 1
     for index, row in enumerate(rows, 1):
         order = index if index < position else index + 1
@@ -416,7 +420,7 @@ class ArchiveDB:
 
     async def pending_attachments(
         self, channel_id: int, message_id: int, archive_generation: int,
-        attachments: List[Tuple[int, int, str, int]],
+        attachments: List[Tuple[int, int, str, int]], *, edited: bool,
     ) -> Optional[Dict[int, int]]:
         """Return Discord ID -> archive slot for files still missing from this message."""
         def sync(conn: sqlite3.Connection) -> Optional[Dict[int, int]]:
@@ -470,12 +474,18 @@ class ArchiveDB:
                         slot = max(index, next_slot)
                         while slot in used:
                             slot += 1
-                        used.add(slot)
+                    next_slot = slot + 1
+                    if edited and slot in archived:
+                        # A replacement can have the same name and size. Give it a
+                        # temporary slot until import can compare archive checksums.
+                        slot = max(used) + 1
+                    used.add(slot)
                     conn.execute(
                         "INSERT INTO attachment_slot(channel_id, message_id, attachment_index, attachment_id) VALUES (?, ?, ?, ?)",
                         (channel_id, message_id, slot, attachment_id),
                     )
-                next_slot = slot + 1
+                else:
+                    next_slot = slot + 1
                 if slot not in archived:
                     pending[attachment_id] = slot
             return pending
@@ -1142,15 +1152,8 @@ async def undelete_epubs(
 
 async def move_epub_after(channel_id: int, moving_id: int, target_id: Optional[int]) -> None:
     def sync(conn: sqlite3.Connection) -> None:
-        rows = conn.execute(
-            """
-            SELECT id, effective_order FROM archived_epub
-            WHERE channel_id = ? AND is_deleted = 0
-            ORDER BY effective_order ASC
-            """,
-            (channel_id,),
-        ).fetchall()
-        ids = [row["id"] for row in rows]
+        rows = channel_order(conn, channel_id)
+        ids = [row["id"] for row in rows if not row["is_deleted"]]
         if moving_id not in ids:
             raise ValueError("Selected EPUB is no longer available")
         ids.remove(moving_id)
@@ -1160,12 +1163,12 @@ async def move_epub_after(channel_id: int, moving_id: int, target_id: Optional[i
             if target_id not in ids:
                 raise ValueError("Placement target is no longer available")
             ids.insert(ids.index(target_id) + 1, moving_id)
-        # Reuse only the active slots so a later restore keeps its reserved place.
-        for row, row_id in zip(rows, ids):
-            conn.execute(
-                "UPDATE archived_epub SET effective_order = ? WHERE id = ?",
-                (row["effective_order"], row_id),
-            )
+        # Assign distinct positions, leaving hidden books in their reserved places.
+        active = iter(ids)
+        for order, row in enumerate(rows, 1):
+            row_id = row["id"] if row["is_deleted"] else next(active)
+            if row_id != row["id"] or row["effective_order"] != order:
+                conn.execute("UPDATE archived_epub SET effective_order = ? WHERE id = ?", (order, row_id))
 
     await ARCHIVE.run(sync)
 

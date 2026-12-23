@@ -237,6 +237,7 @@ async def import_message_epubs(
     pending = await ARCHIVE.pending_attachments(
         message.channel.id, message.id, archive_generation,
         [(i, att.id, att.filename, att.size) for i, att in epubs],
+        edited=message.edited_at is not None,
     )
     if pending is None:
         return 0
@@ -376,6 +377,11 @@ async def live_import_worker() -> None:
             try:
                 fresh_message = await message.channel.fetch_message(message.id)
             except discord.NotFound:
+                continue
+
+            if not any(att.id == attachment_id for att in fresh_message.attachments):
+                # A replacement upload has a new ID and no new message event.
+                enqueue_live_message_epubs(fresh_message, archive_generation)
                 continue
 
             await import_message_epubs(
